@@ -1,0 +1,5 @@
+{
+  "_comment": "Example RFC 5737 TEST-NET CIDRs for demonstration and testing.",
+  "GPTBot": ["192.0.2.0/24"],
+  "PerplexityBot": ["198.51.100.0/24"]
+}

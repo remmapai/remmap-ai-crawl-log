@@ -1,0 +1,8 @@
+# Example Documentation
+
+> Curated documentation entry points for AI assistants.
+
+## Core Guides
+- [Getting Started](https://example.com/docs/getting-started)
+- [API Reference](https://example.com/docs/api)
+- [Release Notes](https://example.com/blog/release-notes)

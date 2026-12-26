@@ -1,0 +1,4 @@
+#Version: 1.0
+#Fields: date time x-edge-location sc-bytes c-ip cs-method cs(Host) cs-uri-stem sc-status cs(Referer) cs(User-Agent) cs-uri-query
+2026-12-26	10:02:01	IAD89-P1	4096	192.0.2.18	GET	example.com	/docs/getting-started	200	-	Mozilla/5.0%20(compatible;%20Amazonbot/0.1;%20+https://developer.amazon.com/support/amazonbot)	-
+2026-12-26	10:02:05	IAD89-P1	2048	198.51.100.22	GET	example.com	/search	200	-	Mozilla/5.0%2520(compatible;%2520DuckAssistBot/1.0)	q=cli

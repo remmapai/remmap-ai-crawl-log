@@ -1,0 +1,58 @@
+name: "RemMap AI Crawl Log Analyzer"
+description: "Zero-dependency offline AI crawler log analyzer for nginx, Apache, Cloudflare Logpush, and AWS CloudFront logs with SARIF 2.1.0 output."
+author: "RemMap"
+branding:
+  icon: "activity"
+  color: "blue"
+inputs:
+  path:
+    description: "Log file (.log, .ndjson, .tsv, .gz) or directory to analyze"
+    required: true
+  input-format:
+    description: "Log format: auto, nginx, apache, cloudflare, cloudfront"
+    required: false
+    default: "auto"
+  robots:
+    description: "Optional path to robots.txt for Disallow cross-check"
+    required: false
+    default: ""
+  sitemap:
+    description: "Optional path to sitemap.xml (.xml or .xml.gz) for crawl budget cross-check"
+    required: false
+    default: ""
+  llms-txt:
+    description: "Optional path to llms.txt for AI discovery cross-check"
+    required: false
+    default: ""
+  ip-ranges:
+    description: "Optional path to JSON file mapping bot names to official CIDR ranges"
+    required: false
+    default: ""
+  baseline:
+    description: "Optional path to baseline JSON file"
+    required: false
+    default: ""
+  fail-on:
+    description: "Minimum severity to fail CI: error, warning, info, none"
+    required: false
+    default: "error"
+  sarif-file:
+    description: "Optional path to write SARIF 2.1.0 report"
+    required: false
+    default: ""
+runs:
+  using: "composite"
+  steps:
+    - name: Run remmap-ai-crawl-log
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_FORMAT: ${{ inputs.input-format }}
+        INPUT_ROBOTS: ${{ inputs.robots }}
+        INPUT_SITEMAP: ${{ inputs.sitemap }}
+        INPUT_LLMS_TXT: ${{ inputs.llms-txt }}
+        INPUT_IP_RANGES: ${{ inputs.ip-ranges }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+      run: bash "${GITHUB_ACTION_PATH}/scripts/action-run.sh"

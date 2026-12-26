@@ -1,6 +1,6 @@
 ---
 name: remmap-ai-crawl-log
-description: Analyze web server access logs (nginx, Apache, Cloudflare Logpush, AWS CloudFront) locally for AI crawler traffic, spoofed User-Agents, and robots.txt/sitemap.xml/llms.txt compliance.
+description: Analyze web server access logs (nginx, Apache, Cloudflare Logpush, AWS CloudFront, ALB, S3, HAProxy, IIS, Envoy, Fastly, Akamai) locally for AI crawler traffic, spoofed User-Agents, and robots.txt/sitemap.xml/llms.txt compliance.
 ---
 
 # remmap-ai-crawl-log

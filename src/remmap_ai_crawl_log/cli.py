@@ -9,11 +9,14 @@ from pathlib import Path
 
 from . import __version__
 from .baseline import filter_baseline, load_baseline, write_baseline
+from .export_waf import render_waf_export
+from .ranges import fetch_official_ranges, load_bundled_ranges
+from .rdns import ReverseDnsVerifier
 from .mcp_server import run_stdio_server
 from .parsers import SUPPORTED_FORMATS
 from .registry import BOT_REGISTRY, REGISTRY_VERSION
 from .report import OUTPUT_FORMATS, render_report
-from .rules import RULES, analyze_files
+from .rules import RULES, analyze_files, load_honeypot_paths
 
 _SEVERITY_ORDER = {"none": 99, "never": 99, "error": 3, "warning": 2, "info": 1}
 _FINDING_RANK = {"error": 3, "warning": 2, "info": 1}
@@ -29,7 +32,7 @@ def _should_fail(findings_severities: list[str], fail_on: str) -> bool:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="remmap-ai-crawl-log",
-        description="Zero-dependency offline AI crawler log analyzer for nginx, Apache, Cloudflare Logpush, and AWS CloudFront logs.",
+        description="Zero-dependency offline AI crawler log analyzer for nginx, Apache, Cloudflare Logpush, AWS CloudFront, ALB, S3, HAProxy, IIS, Envoy, Fastly, and Akamai logs.",
     )
     parser.add_argument("--version", action="version", version=f"remmap-ai-crawl-log {__version__}")
     parser.add_argument("--mcp", action="store_true", help="Run the offline stdio MCP server")
@@ -76,6 +79,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_analyze.add_argument("--baseline", help="Path to baseline JSON file to suppress known findings")
     p_analyze.add_argument("--write-baseline", help="Write current findings to a baseline JSON file")
     p_analyze.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit non-zero when a log source is unrecognized or mostly unparsed (ACL017)",
+    )
+    p_analyze.add_argument(
+        "--honeypot-paths",
+        action="append",
+        default=[],
+        metavar="PATHS",
+        help="Trap URLs to flag (comma-separated list and/or a file with one path per line); repeatable",
+    )
+    p_analyze.add_argument(
+        "--export-waf",
+        choices=("cloudflare", "nginx", "nftables", "robots"),
+        default=None,
+        help="Generate block rules for spoofed or abusive crawlers",
+    )
+    p_analyze.add_argument(
+        "--export-waf-output",
+        default=None,
+        help="Write --export-waf output to this file (default: stdout if --output is set, otherwise remmap-export-waf.txt)",
+    )
+    p_analyze.add_argument(
+        "--verify-rdns",
+        action="store_true",
+        help="Optional network check: forward-confirmed reverse DNS for declared crawler IPs (off by default)",
+    )
+    p_analyze.add_argument(
+        "--bundled-ranges",
+        action="store_true",
+        help="Verify declared crawler IPs against the bundled snapshot of officially published ranges",
+    )
+    p_analyze.add_argument(
         "--fail-on",
         choices=("error", "warning", "info", "none", "never"),
         default="error",
@@ -86,10 +122,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_bots.add_argument("--format", dest="output_format", choices=("text", "json"), default="text")
     p_bots.add_argument("--category", choices=("training", "search", "user-fetch", "scraper"), default=None)
 
-    p_rules = sub.add_parser("list-rules", help="List all audit rules (ACL001-ACL016)")
+    p_rules = sub.add_parser("list-rules", help="List all audit rules (ACL001-ACL021)")
     p_rules.add_argument("--format", dest="output_format", choices=("text", "json"), default="text")
 
     sub.add_parser("mcp", help="Run the offline stdio MCP server")
+
+    p_refresh = sub.add_parser("refresh-ranges", help="Download current official crawler IP ranges (requires network)")
+    p_refresh.add_argument("--output", "-o", required=True, help="Write refreshed ranges JSON to this file")
     return parser
 
 
@@ -120,9 +159,24 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  {r.id}  {r.severity.upper():7s}  [{r.category:12s}]  {r.title}")
         return 0
 
+    if args.command == "refresh-ranges":
+        data = fetch_official_ranges()
+        errors = data.get("errors") or {}
+        Path(args.output).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        bots = [k for k, v in data.items() if isinstance(v, list)]
+        print(f"wrote {len(bots)} crawler range list(s) to {args.output}", file=sys.stderr)
+        if errors:
+            for bot, err in sorted(errors.items()):
+                print(f"warning: {bot}: {err}", file=sys.stderr)
+            return 1 if not bots else 0
+        return 0
+
     if args.command == "analyze":
         ip_mode = "keep" if args.keep_ips else args.ip_mode
         try:
+            bundled = None
+            if args.bundled_ranges and not args.ip_ranges:
+                bundled = load_bundled_ranges()
             report = analyze_files(
                 args.paths,
                 input_format=args.input_format,
@@ -132,6 +186,9 @@ def main(argv: list[str] | None = None) -> int:
                 llms_txt_path=args.llms_txt,
                 ip_ranges_path=args.ip_ranges,
                 storm_rpm=args.storm_rpm,
+                honeypot_paths=load_honeypot_paths(args.honeypot_paths),
+                rdns_verifier=ReverseDnsVerifier() if args.verify_rdns else None,
+                ip_ranges_data=bundled,
             )
             if args.write_baseline:
                 write_baseline(args.write_baseline, report.findings)
@@ -150,7 +207,25 @@ def main(argv: list[str] | None = None) -> int:
         else:
             sys.stdout.write(rendered)
 
-        return 1 if _should_fail([f.severity for f in report.findings], args.fail_on) else 0
+        if args.export_waf:
+            exported = render_waf_export(
+                args.export_waf,
+                ips=list(getattr(report, "block_ips", [])),
+                user_agents=list(getattr(report, "block_user_agents", [])),
+                honeypot_paths=list(getattr(report, "honeypot_paths", [])),
+            )
+            if args.export_waf_output:
+                Path(args.export_waf_output).write_text(exported, encoding="utf-8")
+            elif args.output:
+                sys.stdout.write(exported)
+            else:
+                Path("remmap-export-waf.txt").write_text(exported, encoding="utf-8")
+                print("wrote WAF export to remmap-export-waf.txt", file=sys.stderr)
+
+        failed = _should_fail([f.severity for f in report.findings], args.fail_on)
+        if args.strict and any(f.rule_id == "ACL017" for f in report.findings) and args.fail_on not in ("none", "never"):
+            failed = True
+        return 1 if failed else 0
 
     parser.print_help()
     return 0

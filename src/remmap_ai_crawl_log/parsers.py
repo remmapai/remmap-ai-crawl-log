@@ -4,6 +4,11 @@ Supports:
 - nginx / Apache Combined and Common Log Format
 - Cloudflare Logpush JSON / NDJSON
 - AWS CloudFront standard TSV logs
+- AWS Application Load Balancer and S3 server access logs
+- HAProxy HTTP logs
+- Microsoft IIS W3C Extended logs
+- Envoy access logs (default text and JSON)
+- Fastly JSON and Akamai DataStream JSON logs
 - Plain files, directories, and .gz compressed logs
 """
 
@@ -21,7 +26,10 @@ from urllib.parse import unquote, urlsplit
 
 from .models import LogEntry
 
-SUPPORTED_FORMATS = ("auto", "nginx", "apache", "cloudflare", "cloudfront")
+SUPPORTED_FORMATS = (
+    "auto", "nginx", "apache", "cloudflare", "cloudfront",
+    "alb", "s3", "haproxy", "iis", "envoy", "fastly", "akamai",
+)
 
 # nginx / Apache Combined or Common Log Format
 _CLF_RE = re.compile(
@@ -199,6 +207,16 @@ def _parse_cloudflare_obj(
     referer = str(obj.get("ClientRequestReferer") or obj.get("referer") or "")
     host = str(obj.get("ClientRequestHost") or obj.get("host") or "")
     ts = _parse_cf_time(obj.get("EdgeStartTimestamp") or obj.get("EdgeEndTimestamp") or obj.get("timestamp"))
+    score_raw = obj.get("BotScore", obj.get("botScore", obj.get("bot_score")))
+    bot_score: int | None = None
+    if score_raw not in (None, ""):
+        try:
+            bot_score = int(score_raw)
+        except (TypeError, ValueError):
+            bot_score = None
+    asn_raw = obj.get("ClientASN", obj.get("clientASN", obj.get("client_asn", "")))
+    ja3 = str(obj.get("JA3Hash") or obj.get("ja3Hash") or obj.get("ja3") or "")
+    ja4 = str(obj.get("JA4") or obj.get("JA4Hash") or obj.get("ja4") or "")
     return LogEntry(
         timestamp=ts,
         client_ip=privacy.sanitize(raw_ip),
@@ -214,6 +232,10 @@ def _parse_cloudflare_obj(
         line_number=line_number,
         log_format="cloudflare",
         raw_ip=raw_ip,
+        bot_score=bot_score,
+        client_asn="" if asn_raw in (None, "") else str(asn_raw),
+        ja3=ja3,
+        ja4=ja4,
     )
 
 
@@ -301,19 +323,53 @@ def _parse_cloudfront_line(
 
 def detect_format_from_sample(lines: list[str]) -> str:
     """Detect log format from initial non-empty lines."""
-    for raw in lines:
-        s = raw.strip()
-        if not s:
-            continue
+    from . import formats as F
+
+    stripped = [raw.strip() for raw in lines if raw.strip()]
+    if F.is_iis_header(stripped):
+        return "iis"
+    for s in stripped:
         if s.startswith("#Version:") or s.startswith("#Fields:"):
             return "cloudfront"
+        if s.startswith("#"):
+            continue
         if s.startswith("{") or s.startswith("["):
-            return "cloudflare"
+            obj: Any = None
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                if s.startswith("[") and F.looks_like_envoy_text(s):
+                    return "envoy"
+                if s.startswith("["):
+                    return "cloudflare"  # JSON array document (possibly multi-line)
+                # NDJSON line longer than nothing; try next line
+                continue
+            if s.startswith("[") and F.looks_like_envoy_text(s):
+                return "envoy"
+            if isinstance(obj, list):
+                obj = obj[0] if obj else None
+            kind = F.classify_json_object(obj)
+            return kind or "json-unknown"
+        if s.startswith("#Version:") or s.startswith("#Fields:"):
+            return "cloudfront"
         if "\t" in s and len(s.split("\t")) >= 9 and re.match(r"^\d{4}-\d{2}-\d{2}\t\d{2}:\d{2}:\d{2}\t", s):
             return "cloudfront"
+        if F.looks_like_alb(s):
+            return "alb"
+        if F.looks_like_s3(s):
+            return "s3"
+        if F.looks_like_haproxy(s):
+            return "haproxy"
+        if F.looks_like_envoy_text(s):
+            return "envoy"
+        if F.looks_like_iis_row(s):
+            return "iis"
         if _CLF_RE.match(s):
             return "nginx"
     return "nginx"
+
+
+_JSON_FORMATS = ("cloudflare", "fastly", "akamai", "json-unknown")
 
 
 def iter_stream(
@@ -325,10 +381,14 @@ def iter_stream(
     stats_out: dict[str, Any] | None = None,
 ) -> Iterator[LogEntry]:
     """Stream-parse a text log stream into LogEntry records."""
+    from . import formats as F
+
+    if input_format not in SUPPORTED_FORMATS:
+        raise ValueError(f"Unsupported input format: {input_format!r}")
     priv = privacy or IPPrivacy("hash")
     buffered: list[str] = []
     if input_format == "auto":
-        for _ in range(10):
+        for _ in range(25):
             line = stream.readline()
             if not line:
                 break
@@ -337,8 +397,9 @@ def iter_stream(
     else:
         detected = input_format
 
-    fmt = "nginx" if detected in ("nginx", "apache") else detected
-    fmt_label = detected if detected in ("nginx", "apache", "cloudflare", "cloudfront") else "nginx"
+    fmt_label = detected if detected in SUPPORTED_FORMATS and detected != "auto" else "unknown"
+    if detected == "json-unknown":
+        fmt_label = "unknown"
 
     total_lines = 0
     parsed = 0
@@ -353,13 +414,40 @@ def iter_stream(
             idx += 1
             yield idx, line
 
-    if fmt == "cloudflare":
-        # Support both NDJSON (one object per line) and a JSON array document.
+    json_like = detected in _JSON_FORMATS or (detected == "envoy")
+    if json_like:
+        # Decide JSON vs text for envoy by looking at the first content line.
         first_non_empty = ""
+        if not buffered:
+            for _ in range(25):
+                line = stream.readline()
+                if not line:
+                    break
+                buffered.append(line)
         for b in buffered:
             if b.strip():
                 first_non_empty = b.strip()
                 break
+        if detected == "envoy" and not first_non_empty.startswith(("{", "[{")) and not (first_non_empty.startswith("[") and first_non_empty[1:2] in ("{", "]", "", "\n")):
+            json_like = False
+
+    if json_like:
+        def _parse_json_obj(obj: Any, line_no: int) -> LogEntry | None:
+            kind = detected
+            if kind == "json-unknown":
+                return None
+            if kind == "cloudflare":
+                if F.classify_json_object(obj) is None:
+                    return None
+                return _parse_cloudflare_obj(obj, source_file=source_file, line_number=line_no, privacy=priv)
+            if kind == "fastly":
+                return F.parse_fastly_json(obj, source_file=source_file, line_number=line_no, privacy=priv)
+            if kind == "akamai":
+                return F.parse_akamai_json(obj, source_file=source_file, line_number=line_no, privacy=priv)
+            if kind == "envoy":
+                return F.parse_envoy_json(obj, source_file=source_file, line_number=line_no, privacy=priv)
+            return None
+
         if first_non_empty.startswith("["):
             full_text = "".join(buffered) + stream.read()
             total_lines = full_text.count("\n") + (1 if full_text and not full_text.endswith("\n") else 0)
@@ -367,7 +455,7 @@ def iter_stream(
                 arr = json.loads(full_text)
                 if isinstance(arr, list):
                     for i, obj in enumerate(arr, start=1):
-                        entry = _parse_cloudflare_obj(obj, source_file=source_file, line_number=i, privacy=priv)
+                        entry = _parse_json_obj(obj, i)
                         if entry is not None:
                             parsed += 1
                             yield entry
@@ -388,13 +476,13 @@ def iter_stream(
                 except json.JSONDecodeError:
                     errors += 1
                     continue
-                entry = _parse_cloudflare_obj(obj, source_file=source_file, line_number=line_no, privacy=priv)
+                entry = _parse_json_obj(obj, line_no)
                 if entry is not None:
                     parsed += 1
                     yield entry
                 else:
                     errors += 1
-    elif fmt == "cloudfront":
+    elif detected == "cloudfront":
         cf_fields = list(_DEFAULT_CLOUDFRONT_FIELDS)
         for line_no, raw in _all_lines():
             s = raw.rstrip("\r\n")
@@ -407,30 +495,56 @@ def iter_stream(
                 continue
             total_lines += 1
             entry = _parse_cloudfront_line(
-                s,
-                cf_fields,
-                source_file=source_file,
-                line_number=line_no,
-                privacy=priv,
+                s, cf_fields, source_file=source_file, line_number=line_no, privacy=priv
             )
             if entry is not None:
                 parsed += 1
                 yield entry
             else:
                 errors += 1
-    else:
+    elif detected == "iis":
+        fields = list(F.IIS_DEFAULT_FIELDS)
         for line_no, raw in _all_lines():
             s = raw.strip()
             if not s:
                 continue
+            if s.lower().startswith("#fields:"):
+                fields = s[len("#fields:"):].strip().split()
+                continue
+            if s.startswith("#"):
+                continue
             total_lines += 1
-            entry = _parse_clf_line(
-                s,
-                source_file=source_file,
-                line_number=line_no,
-                fmt_label=fmt_label,
-                privacy=priv,
-            )
+            entry = F.parse_iis_line(s, fields, source_file=source_file, line_number=line_no, privacy=priv)
+            if entry is not None:
+                parsed += 1
+                yield entry
+            else:
+                errors += 1
+    else:
+        line_parsers = {
+            "alb": F.parse_alb_line,
+            "s3": F.parse_s3_line,
+            "haproxy": F.parse_haproxy_line,
+            "envoy": F.parse_envoy_text_line,
+        }
+        parser = line_parsers.get(detected)
+        for line_no, raw in _all_lines():
+            s = raw.strip()
+            if not s:
+                continue
+            if s.startswith("#") and detected in ("nginx", "apache"):
+                continue
+            total_lines += 1
+            if parser is not None:
+                entry = parser(s, source_file=source_file, line_number=line_no, privacy=priv)
+            else:
+                entry = _parse_clf_line(
+                    s,
+                    source_file=source_file,
+                    line_number=line_no,
+                    fmt_label=fmt_label if fmt_label in ("nginx", "apache") else "nginx",
+                    privacy=priv,
+                )
             if entry is not None:
                 parsed += 1
                 yield entry

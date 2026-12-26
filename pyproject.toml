@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "remmap-ai-crawl-log"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-dependency offline AI crawler log analyzer for nginx, Apache, Cloudflare Logpush, and AWS CloudFront logs with IP verification, robots.txt/sitemap/llms.txt cross-checks, SARIF 2.1.0, HTML reports, and MCP server mode."
 readme = "README.md"
 license = { text = "MIT" }
@@ -55,3 +55,6 @@ remmap-ai-crawl-log-mcp = "remmap_ai_crawl_log.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+remmap_ai_crawl_log = ["data/*.json"]

@@ -16,7 +16,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "analyze_crawl_log_text",
         "description": (
             "Analyze inline web server access log text (nginx/Apache CLF/Combined, Cloudflare Logpush JSON/NDJSON, "
-            "or AWS CloudFront TSV) for AI crawler activity, spoofed User-Agents, and robots.txt/sitemap/llms.txt compliance."
+            "AWS CloudFront TSV, AWS ALB, S3 server access, HAProxy, IIS, Envoy, Fastly JSON, or Akamai JSON) for AI crawler activity, spoofed User-Agents, and robots.txt/sitemap/llms.txt compliance."
         ),
         "inputSchema": {
             "type": "object",
@@ -83,7 +83,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "list_audit_rules",
-        "description": "List all AI crawler log audit rules (ACL001-ACL016).",
+        "description": "List all AI crawler log audit rules (ACL001-ACL021).",
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]

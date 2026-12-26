@@ -1,6 +1,6 @@
 # remmap-ai-crawl-log
 
-Zero-dependency, offline AI crawler log analyzer for **nginx**, **Apache**, **Cloudflare Logpush**, and **AWS CloudFront** access logs.
+Zero-dependency, offline AI crawler log analyzer for **nginx**, **Apache**, **Cloudflare Logpush**, **AWS CloudFront**, **AWS ALB**, **S3 server access**, **HAProxy**, **IIS**, **Envoy**, **Fastly**, and **Akamai** access logs.
 
 Inspect how AI crawlers (`GPTBot`, `ClaudeBot`, `PerplexityBot`, `OAI-SearchBot`, `Applebot-Extended`, `Bytespider`, and 14 more) interact with your site—locally, with zero log uploads and privacy-by-design IP handling.
 
@@ -10,6 +10,19 @@ Inspect how AI crawlers (`GPTBot`, `ClaudeBot`, `PerplexityBot`, `OAI-SearchBot`
   - nginx / Apache Combined & Common Log Format
   - Cloudflare Logpush JSON & NDJSON
   - AWS CloudFront standard TSV logs
+  - AWS Application Load Balancer access logs
+  - AWS S3 server access logs
+  - HAProxy HTTP logs
+  - Microsoft IIS W3C Extended logs
+  - Envoy access logs (default text and JSON)
+  - Fastly JSON and Akamai DataStream JSON logs
+- **No silent misses**: a non-empty log that yields zero parsed entries, or where more than half the lines fail to parse, raises `ACL017`. `--strict` exits non-zero in that case.
+- **Encoded-path hardening**: request paths are percent-decoded iteratively (bounded, so double-encoding such as `%252e` is unwound) and normalized before sensitive-path and `robots.txt` checks. `ACL018` flags traversal and encoded-path evasion.
+- **Disguised scraper detection (`ACL019`)**: uses Cloudflare `BotScore`, `ClientASN`, `JA3Hash`, and `JA4` together with burst cadence, systematic crawling without static assets, and 403/404 ratios, including JA4 fingerprints shared across rotating client IPs.
+- **Honeypot / trap URLs (`ACL020`)**: `--honeypot-paths` flags any client that requests a trap URL.
+- **Block-rule export**: `--export-waf {cloudflare,nginx,nftables,robots}` writes ready-to-review block rules for spoofed or abusive crawlers.
+- **Optional reverse DNS (`--verify-rdns`)**: off by default. Forward-confirmed reverse DNS against official crawler domains (`ACL021`).
+- **Bundled official IP ranges**: `--bundled-ranges` verifies declared crawlers against a bundled snapshot of published ranges. `refresh-ranges --output FILE` downloads the current lists.
 - **Privacy by design**: client IPs are salted-SHA-256 hashed (per-run random salt) or dropped by default. Raw IPs are never written to reports unless `--keep-ips` is explicitly passed.
 - **Versioned AI crawler registry (`2026.12`)**: 20 known AI bots categorized into `training`, `search`, `user-fetch`, and `scraper`.
 - **Offline CIDR IP verification (`--ip-ranges`)**: verify claimed bot User-Agents against published IP ranges to flag spoofed crawlers.
@@ -17,7 +30,7 @@ Inspect how AI crawlers (`GPTBot`, `ClaudeBot`, `PerplexityBot`, `OAI-SearchBot`
   - `--robots`: RFC 9309 `robots.txt` compliance (detects bots ignoring `Disallow:` rules and training bots without explicit directives)
   - `--sitemap`: `sitemap.xml` / `.xml.gz` crawl-budget waste and orphan URL detection
   - `--llms-txt`: measures whether AI bots fetch `/llms.txt` and its curated links
-- **16 audit rules (`ACL001`–`ACL016`)** covering spoofed UAs, `robots.txt` violations, sensitive path probing (`/.env`, `/.git`, `/wp-admin`), 403 silent blocks, 429 rate limits, crawl storms, 404/5xx spikes, redirect chains, bandwidth share, and query-string traps.
+- **21 audit rules (`ACL001`–`ACL021`)** covering spoofed UAs, `robots.txt` violations, sensitive path probing (`/.env`, `/.git`, `/wp-admin`), 403 silent blocks, 429 rate limits, crawl storms, 404/5xx spikes, redirect chains, bandwidth share, and query-string traps.
 - **6 output formats**: `text`, `json`, `markdown`, standalone `html` (zero external CDNs/scripts), `csv`, and `sarif` (SARIF 2.1.0 for GitHub Code Scanning).
 - **CI baselines & GitHub Action**: `--baseline`, `--write-baseline`, `--fail-on`, and composite `action.yml`.
 - **Offline MCP stdio server**: `remmap-ai-crawl-log-mcp` / `remmap-ai-crawl-log --mcp`.
@@ -78,6 +91,11 @@ remmap-ai-crawl-log list-rules
 | `ACL014` | warning | cost | High bandwidth share consumed by training/scraper bots |
 | `ACL015` | info | crawl-budget | Query-string / faceted URL crawl trap |
 | `ACL016` | info | security | Non-GET/HEAD HTTP methods used by AI crawler |
+| `ACL017` | warning | coverage | Unrecognized or unparsed log format |
+| `ACL018` | error | security | Path traversal or encoded path probing |
+| `ACL019` | warning | security | Disguised or residential-proxy scraper behavior |
+| `ACL020` | error | security | Honeypot / trap URL accessed |
+| `ACL021` | error | authenticity | Reverse DNS verification failed for declared crawler |
 
 ## Baselines & CI Gating
 
@@ -92,7 +110,7 @@ remmap-ai-crawl-log analyze logs/ --baseline crawl-baseline.json --fail-on warni
 ## GitHub Action
 
 ```yaml
-- uses: remmapai/remmap-ai-crawl-log@v0.1.0
+- uses: remmapai/remmap-ai-crawl-log@v0.2.0
   with:
     path: logs/
     robots: robots.txt

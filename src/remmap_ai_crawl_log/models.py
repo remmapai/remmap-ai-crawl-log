@@ -47,6 +47,10 @@ class LogEntry:
     line_number: int = 0
     log_format: str = "unknown"
     raw_ip: str = ""  # transient in-memory only for CIDR verification; never serialized unless keep-ips
+    bot_score: int | None = None  # Cloudflare BotScore (1 = automated, 99 = human) when present
+    client_asn: str = ""
+    ja3: str = ""
+    ja4: str = ""
 
 
 @dataclass(frozen=True)

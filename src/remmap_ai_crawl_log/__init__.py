@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from .models import AnalysisReport, BotProfile, BotStats, Finding, LogEntry, Rule
 from .registry import BOT_REGISTRY, REGISTRY_VERSION, IPRangeVerifier, match_bot

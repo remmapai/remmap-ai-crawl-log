@@ -1,4 +1,4 @@
-"""Audit rules (ACL001-ACL016) and streaming AI crawler analytics engine."""
+"""Audit rules (ACL001-ACL021) and streaming AI crawler analytics engine."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from typing import Any, Iterable
 from .crosscheck import LlmsTxtPolicy, RobotsPolicy, SitemapIndex
 from .models import AnalysisReport, BotProfile, BotStats, Finding, LogEntry, Rule
 from .parsers import IPPrivacy, discover_log_files, iter_file, iter_stream
+from .paths import normalize_path, traversal_reasons
 from .registry import BOT_BY_NAME, REGISTRY_VERSION, IPRangeVerifier, match_bot
 
 RULES: dict[str, Rule] = {
@@ -142,6 +143,46 @@ RULES: dict[str, Rule] = {
         description="An AI crawler sent non-read HTTP methods (such as POST, PUT, DELETE, or PATCH) to origin endpoints.",
         remediation="Verify whether the traffic is spoofed and block unexpected HTTP methods for crawler User-Agents at the edge.",
     ),
+    "ACL017": Rule(
+        id="ACL017",
+        title="Unrecognized or Unparsed Log Format",
+        severity="warning",
+        category="coverage",
+        description="A non-empty log source produced zero parsed entries, or more than half of its lines failed to parse, so results may be incomplete rather than clean.",
+        remediation="Check the log format and pass --input-format explicitly (nginx, apache, cloudflare, cloudfront, alb, s3, haproxy, iis, envoy, fastly, akamai). Use --strict to fail CI when logs cannot be parsed.",
+    ),
+    "ACL018": Rule(
+        id="ACL018",
+        title="Path Traversal or Encoded Path Probing",
+        severity="error",
+        category="security",
+        description="A request used dot-dot segments, percent-encoded or double-encoded path characters, backslash separators, or NUL bytes to probe or evade path filters.",
+        remediation="Normalize and decode request paths at the edge before applying access rules, reject traversal sequences, and verify the targeted files are not exposed.",
+    ),
+    "ACL019": Rule(
+        id="ACL019",
+        title="Disguised or Residential-Proxy Scraper Behavior",
+        severity="warning",
+        category="security",
+        description="A client presenting a normal browser User-Agent showed automated scraping signals such as a low Cloudflare BotScore, burst cadence, systematic crawling without static-asset fetches, a high 403/404 ratio, or a JA3/JA4 fingerprint shared across many client IPs.",
+        remediation="Review the client and fingerprint in CDN bot analytics, apply managed challenges or rate limits to the JA3/JA4 fingerprint or ASN, and confirm the traffic is not a legitimate browser user.",
+    ),
+    "ACL020": Rule(
+        id="ACL020",
+        title="Honeypot / Trap URL Accessed",
+        severity="error",
+        category="security",
+        description="A client requested a configured honeypot or trap URL that legitimate users and compliant crawlers never request.",
+        remediation="Block or challenge the client at the WAF or CDN, and export block rules with --export-waf.",
+    ),
+    "ACL021": Rule(
+        id="ACL021",
+        title="Reverse DNS Verification Failed for Declared Crawler",
+        severity="error",
+        category="authenticity",
+        description="Forward-confirmed reverse DNS for a client claiming a known crawler User-Agent failed, or the confirmed hostname is outside the operator's official crawler domains.",
+        remediation="Treat the requests as spoofed and block or challenge them; re-check with the operator's published IP ranges.",
+    ),
 }
 
 _SENSITIVE_PATH_RE = re.compile(
@@ -167,6 +208,96 @@ _SENSITIVE_PATH_RE = re.compile(
 _STATIC_ASSET_EXT_RE = re.compile(
     r"(?i)\.(?:css|js|mjs|png|jpg|jpeg|gif|svg|webp|ico|woff|woff2|ttf|eot|map)$"
 )
+
+
+class _ClientAccumulator:
+    """Per-client behavior for non-declared-bot traffic and honeypot hits."""
+
+    def __init__(self, entry: LogEntry) -> None:
+        self.raw_ip = entry.raw_ip
+        self.display_ip = entry.client_ip or "<dropped>"
+        self.user_agent = entry.user_agent
+        self.label = ""
+        self.requests = 0
+        self.paths: Counter[str] = Counter()
+        self.static_hits = 0
+        self.status_403 = 0
+        self.status_404 = 0
+        self.bot_scores: list[int] = []
+        self.asns: Counter[str] = Counter()
+        self.ja3: set[str] = set()
+        self.ja4: set[str] = set()
+        self.minute_buckets: Counter[str] = Counter()
+        self.first_target = entry.source_file
+        self.first_line: int | None = entry.line_number or None
+
+    def add(self, entry: LogEntry, norm_path: str) -> None:
+        self.requests += 1
+        self.paths[norm_path] += 1
+        if _STATIC_ASSET_EXT_RE.search(norm_path):
+            self.static_hits += 1
+        if entry.status == 403:
+            self.status_403 += 1
+        elif entry.status == 404:
+            self.status_404 += 1
+        if entry.bot_score is not None:
+            self.bot_scores.append(entry.bot_score)
+        if entry.client_asn:
+            self.asns[entry.client_asn] += 1
+        if entry.ja3:
+            self.ja3.add(entry.ja3)
+        if entry.ja4:
+            self.ja4.add(entry.ja4)
+        if entry.timestamp is not None:
+            self.minute_buckets[entry.timestamp.strftime("%Y-%m-%dT%H:%M")] += 1
+
+
+_BROWSER_UA_RE = re.compile(r"(?i)^mozilla/\d")
+
+
+def _looks_like_browser(ua: str) -> bool:
+    return bool(ua) and bool(_BROWSER_UA_RE.search(ua.strip()))
+
+
+def _prepare_honeypots(paths: list[str]) -> list[str]:
+    traps: list[str] = []
+    for raw in paths:
+        p = (raw or "").strip()
+        if not p or p.startswith("#"):
+            continue
+        norm = normalize_path(p)
+        if norm not in traps:
+            traps.append(norm)
+    return traps
+
+
+def _hits_honeypot(norm_path: str, traps: list[str]) -> bool:
+    candidate = norm_path.rstrip("/") or "/"
+    for trap in traps:
+        t = trap.rstrip("/") or "/"
+        if candidate == t:
+            return True
+        if t != "/" and candidate.startswith(t + "/"):
+            return True
+    return False
+
+
+def load_honeypot_paths(values: list[str] | None) -> list[str]:
+    """Expand --honeypot-paths values: comma-separated paths and/or files of paths."""
+    out: list[str] = []
+    for value in values or []:
+        candidate = Path(value)
+        if value and candidate.is_file():
+            for line in candidate.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    out.append(line)
+            continue
+        for part in value.split(","):
+            part = part.strip()
+            if part:
+                out.append(part)
+    return out
 
 
 class _BotAccumulator:
@@ -199,6 +330,11 @@ class _BotAccumulator:
         self.minute_buckets: Counter[str] = Counter()
         self.first_target = ""
         self.first_line: int | None = None
+        self.traversal_hits = 0
+        self.traversal_paths: Counter[str] = Counter()
+        self.spoofed_raw_ips: set[str] = set()
+        self.rdns_failures = 0
+        self.rdns_samples: list[str] = []
 
     def to_stats(self) -> BotStats:
         peak_rpm = max(self.minute_buckets.values()) if self.minute_buckets else 0
@@ -264,8 +400,10 @@ def analyze_entries(
     llms_txt: LlmsTxtPolicy | None = None,
     ip_verifier: IPRangeVerifier | None = None,
     storm_rpm: int = 60,
+    honeypot_paths: list[str] | None = None,
+    rdns_verifier: Any | None = None,
 ) -> AnalysisReport:
-    """Aggregate streaming LogEntry records and evaluate ACL001-ACL016 audit rules."""
+    """Aggregate streaming LogEntry records and evaluate ACL001-ACL021 audit rules."""
     accumulators: dict[str, _BotAccumulator] = {}
     ai_requests = 0
     non_bot_requests = 0
@@ -273,11 +411,35 @@ def analyze_entries(
     total_llms_txt_hits = 0
     llms_linked_fetched: set[str] = set()
     first_source = files_meta[0]["path"] if files_meta else "<stdin>"
+    traps = _prepare_honeypots(honeypot_paths or [])
+    honeypot_hits: dict[str, _ClientAccumulator] = {}
+    honeypot_total = 0
+    clients: dict[str, _ClientAccumulator] = {}
 
     for entry in entries:
+        norm_path = normalize_path(entry.path)
         profile = match_bot(entry.user_agent)
+
+        if traps and _hits_honeypot(norm_path, traps):
+            honeypot_total += 1
+            key = entry.raw_ip or entry.client_ip or "<unknown>"
+            hc = honeypot_hits.get(key)
+            if hc is None:
+                hc = _ClientAccumulator(entry)
+                honeypot_hits[key] = hc
+            hc.add(entry, norm_path)
+            hc.label = profile.name if profile is not None else ""
+
         if profile is None:
             non_bot_requests += 1
+            if _looks_like_browser(entry.user_agent):
+                key = entry.raw_ip or entry.client_ip or ""
+                if key:
+                    cc = clients.get(key)
+                    if cc is None:
+                        cc = _ClientAccumulator(entry)
+                        clients[key] = cc
+                    cc.add(entry, norm_path)
             continue
 
         ai_requests += 1
@@ -320,9 +482,14 @@ def analyze_entries(
             bucket = entry.timestamp.strftime("%Y-%m-%dT%H:%M")
             acc.minute_buckets[bucket] += 1
 
-        if _SENSITIVE_PATH_RE.search(entry.path):
+        if _SENSITIVE_PATH_RE.search(norm_path) or _SENSITIVE_PATH_RE.search(entry.path):
             acc.sensitive_hits += 1
             acc.sensitive_paths[entry.path] += 1
+
+        reasons = traversal_reasons(entry.path)
+        if reasons:
+            acc.traversal_hits += 1
+            acc.traversal_paths[entry.path] += 1
 
         # Offline CIDR verification uses transient raw_ip before discarding
         if ip_verifier is not None:
@@ -331,6 +498,8 @@ def analyze_entries(
                 acc.verified_ip_hits += 1
             elif verified is False:
                 acc.spoofed_ip_hits += 1
+                if entry.raw_ip:
+                    acc.spoofed_raw_ips.add(entry.raw_ip)
                 if len(acc.spoofed_samples) < 5:
                     # Only include sanitized client_ip (or "<dropped>") — never raw IP unless keep-ips
                     sample_ip = entry.client_ip or "<dropped>"
@@ -338,10 +507,20 @@ def analyze_entries(
                         acc.spoofed_samples.append(sample_ip)
 
         # robots.txt cross-check
-        if robots is not None and entry.path != "/robots.txt":
-            if not robots.is_allowed(profile.name, entry.path):
+        if robots is not None and norm_path != "/robots.txt":
+            if not robots.is_allowed(profile.name, norm_path):
                 acc.disallowed_hits += 1
                 acc.disallowed_paths[entry.path] += 1
+
+        if rdns_verifier is not None and entry.raw_ip:
+            _host, ok = rdns_verifier.check(profile.name, entry.raw_ip)
+            if ok is False:
+                acc.rdns_failures += 1
+                sample = entry.client_ip or "<dropped>"
+                if sample not in acc.rdns_samples and len(acc.rdns_samples) < 5:
+                    acc.rdns_samples.append(sample)
+                if entry.raw_ip:
+                    acc.spoofed_raw_ips.add(entry.raw_ip)
 
         # sitemap.xml cross-check (only content URLs returning 2xx/3xx, excluding static assets & robots/llms)
         if sitemap is not None and 200 <= st < 400:
@@ -583,6 +762,180 @@ def analyze_entries(
                 )
             )
 
+    # ACL018: Path Traversal or Encoded Path Probing
+    for acc in sorted_accs:
+        if acc.traversal_hits > 0:
+            samples = [pth for pth, _ in acc.traversal_paths.most_common(5)]
+            findings.append(
+                _make_finding(
+                    "ACL018",
+                    f"{acc.profile.name} sent {acc.traversal_hits} request(s) with traversal or encoded-path evasion (e.g., {', '.join(samples[:3])}).",
+                    target=acc.first_target or first_source,
+                    bot=acc.profile.name,
+                    count=acc.traversal_hits,
+                    line=acc.first_line,
+                    evidence={"traversal_hits": acc.traversal_hits, "sample_paths": samples},
+                )
+            )
+        if acc.rdns_failures > 0:
+            findings.append(
+                _make_finding(
+                    "ACL021",
+                    f"{acc.profile.name} had {acc.rdns_failures} request(s) that failed forward-confirmed reverse DNS for the operator's official crawler domains.",
+                    target=acc.first_target or first_source,
+                    bot=acc.profile.name,
+                    count=acc.rdns_failures,
+                    line=acc.first_line,
+                    evidence={"rdns_failures": acc.rdns_failures, "client_samples": acc.rdns_samples},
+                )
+            )
+
+    # ACL020: Honeypot / trap URL accessed
+    block_ips: set[str] = set()
+    block_uas: set[str] = set()
+    for acc in sorted_accs:
+        block_ips.update(acc.spoofed_raw_ips)
+        if acc.spoofed_ip_hits > 0 or acc.rdns_failures > 0:
+            block_uas.add(acc.profile.name)
+    for key, hc in sorted(honeypot_hits.items(), key=lambda kv: (-kv[1].requests, kv[0])):
+        samples = [pth for pth, _ in hc.paths.most_common(5)]
+        who = hc.label or "A client"
+        findings.append(
+            _make_finding(
+                "ACL020",
+                f"{who} ({hc.display_ip}) requested honeypot/trap URL(s) {hc.requests} time(s): {', '.join(samples[:3])}.",
+                target=hc.first_target or first_source,
+                bot=hc.label,
+                count=hc.requests,
+                line=hc.first_line,
+                evidence={"client": hc.display_ip, "hits": hc.requests, "sample_paths": samples, "user_agent": hc.user_agent},
+            )
+        )
+        if hc.raw_ip:
+            block_ips.add(hc.raw_ip)
+        if hc.label:
+            block_uas.add(hc.label)
+
+    # ACL019: Disguised / residential-proxy scraper behavior
+    ja4_ips: dict[str, set[str]] = defaultdict(set)
+    for key, cc in clients.items():
+        for fp in cc.ja4:
+            ja4_ips[fp].add(key)
+    for key, cc in sorted(clients.items(), key=lambda kv: (-kv[1].requests, kv[0])):
+        reqs = cc.requests
+        if reqs < 8:
+            continue
+        signals: list[str] = []
+        low_score = bool(cc.bot_scores) and (sorted(cc.bot_scores)[len(cc.bot_scores) // 2] <= 30)
+        if low_score:
+            signals.append("low Cloudflare BotScore")
+        peak = max(cc.minute_buckets.values()) if cc.minute_buckets else 0
+        burst = peak >= 20
+        if burst:
+            signals.append(f"burst cadence ({peak}/min)")
+        unique_ratio = len(cc.paths) / reqs
+        systematic = cc.static_hits == 0 and unique_ratio >= 0.8
+        if systematic:
+            signals.append("systematic crawl with no static-asset fetches")
+        err_ratio = (cc.status_403 + cc.status_404) / reqs
+        high_err = err_ratio >= 0.30
+        if high_err:
+            signals.append(f"high 403/404 ratio ({round(err_ratio * 100)}%)")
+        shared = max((len(ja4_ips[fp]) for fp in cc.ja4), default=0)
+        residential = shared >= 3
+        if residential:
+            signals.append(f"JA4 fingerprint shared across {shared} client IPs")
+        strong = low_score or residential
+        behavioral = systematic and (burst or high_err)
+        if len(signals) >= 2 and (strong or behavioral or (burst and high_err)):
+            findings.append(
+                _make_finding(
+                    "ACL019",
+                    f"Browser-UA client {cc.display_ip} made {reqs} requests with disguised-scraper signals: {', '.join(signals)}.",
+                    target=cc.first_target or first_source,
+                    count=reqs,
+                    line=cc.first_line,
+                    evidence={
+                        "client": cc.display_ip,
+                        "requests": reqs,
+                        "signals": signals,
+                        "user_agent": cc.user_agent,
+                        "asn": [a for a, _ in cc.asns.most_common(3)],
+                        "ja3": sorted(cc.ja3)[:3],
+                        "ja4": sorted(cc.ja4)[:3],
+                        "bot_score_median": sorted(cc.bot_scores)[len(cc.bot_scores) // 2] if cc.bot_scores else None,
+                    },
+                )
+            )
+            if cc.raw_ip:
+                block_ips.add(cc.raw_ip)
+
+    # ACL019 (residential proxy): one JA4 fingerprint spread over many browser-UA client IPs.
+    flagged_clients = set(block_ips)
+    for fp, ip_keys in sorted(ja4_ips.items()):
+        if len(ip_keys) < 3:
+            continue
+        members = [clients[k] for k in ip_keys]
+        total = sum(m.requests for m in members)
+        static = sum(m.static_hits for m in members)
+        if total < 12 or static > 0:
+            continue
+        if all((m.raw_ip or "") in flagged_clients for m in members):
+            continue
+        scores = sorted(sc for m in members for sc in m.bot_scores)
+        median = scores[len(scores) // 2] if scores else None
+        low = median is not None and median <= 30
+        if not low and total < 20:
+            continue
+        first = members[0]
+        signals = [f"JA4 fingerprint shared across {len(ip_keys)} client IPs", "no static-asset fetches"]
+        if low:
+            signals.append("low Cloudflare BotScore")
+        findings.append(
+            _make_finding(
+                "ACL019",
+                f"{len(ip_keys)} browser-UA client IPs sharing one JA4 fingerprint made {total} requests consistent with a residential-proxy scraper ({', '.join(signals)}).",
+                target=first.first_target or first_source,
+                count=total,
+                line=first.first_line,
+                evidence={
+                    "ja4": fp,
+                    "client_ips": sorted(m.display_ip for m in members)[:10],
+                    "requests": total,
+                    "signals": signals,
+                    "bot_score_median": median,
+                },
+            )
+        )
+        for m in members:
+            if m.raw_ip:
+                block_ips.add(m.raw_ip)
+
+    # ACL017: Unrecognized or unparsed log format
+    unparsed_files: list[str] = []
+    for meta in files_meta:
+        total = int(meta.get("total_lines", 0) or 0)
+        parsed_n = int(meta.get("parsed_entries", 0) or 0)
+        errs = int(meta.get("parse_errors", 0) or 0)
+        if total <= 0:
+            continue
+        if parsed_n == 0 or (errs / total) > 0.5:
+            unparsed_files.append(str(meta.get("path", "<stdin>")))
+            findings.append(
+                _make_finding(
+                    "ACL017",
+                    f"{meta.get('path', '<stdin>')} has {parsed_n} parsed entr{'y' if parsed_n == 1 else 'ies'} and {errs} unparsed line(s) out of {total}; the log format may be unrecognized (detected: {meta.get('format', 'unknown')}).",
+                    target=str(meta.get("path", "<stdin>")),
+                    count=errs or total,
+                    evidence={
+                        "total_lines": total,
+                        "parsed_entries": parsed_n,
+                        "parse_errors": errs,
+                        "detected_format": meta.get("format", "unknown"),
+                    },
+                )
+            )
+
     # Site-wide llms.txt checks (ACL008, ACL009)
     crosschecks: dict[str, Any] = {
         "robots_enabled": robots is not None,
@@ -652,7 +1005,7 @@ def analyze_entries(
     parsed_entries = sum(int(m.get("parsed_entries", 0)) for m in files_meta)
     parse_errors = sum(int(m.get("parse_errors", 0)) for m in files_meta)
 
-    return AnalysisReport(
+    report = AnalysisReport(
         files=files_meta,
         total_lines=total_lines,
         parsed_entries=parsed_entries,
@@ -666,6 +1019,12 @@ def analyze_entries(
         findings=findings,
         crosschecks=crosschecks,
     )
+    # In-memory only (never serialized): raw client IPs and UA tokens for --export-waf.
+    report.block_ips = sorted(block_ips)  # type: ignore[attr-defined]
+    report.block_user_agents = sorted(block_uas)  # type: ignore[attr-defined]
+    report.honeypot_paths = list(traps)  # type: ignore[attr-defined]
+    report.unparsed_files = unparsed_files  # type: ignore[attr-defined]
+    return report
 
 
 def analyze_files(
@@ -678,6 +1037,9 @@ def analyze_files(
     llms_txt_path: str | Path | None = None,
     ip_ranges_path: str | Path | None = None,
     storm_rpm: int = 60,
+    honeypot_paths: list[str] | None = None,
+    rdns_verifier: Any | None = None,
+    ip_ranges_data: dict[str, Any] | None = None,
 ) -> AnalysisReport:
     """Discover and stream-analyze one or more log files or directories."""
     paths = discover_log_files(targets)
@@ -685,7 +1047,12 @@ def analyze_files(
     robots = RobotsPolicy.from_file(robots_path) if robots_path else None
     sitemap = SitemapIndex.from_file(sitemap_path) if sitemap_path else None
     llms_txt = LlmsTxtPolicy.from_file(llms_txt_path) if llms_txt_path else None
-    ip_verifier = IPRangeVerifier.from_file(ip_ranges_path) if ip_ranges_path else None
+    if ip_ranges_path:
+        ip_verifier = IPRangeVerifier.from_file(ip_ranges_path)
+    elif ip_ranges_data is not None:
+        ip_verifier = IPRangeVerifier.from_dict(ip_ranges_data)
+    else:
+        ip_verifier = None
 
     files_meta: list[dict[str, Any]] = []
 
@@ -704,6 +1071,8 @@ def analyze_files(
         llms_txt=llms_txt,
         ip_verifier=ip_verifier,
         storm_rpm=storm_rpm,
+        honeypot_paths=honeypot_paths,
+        rdns_verifier=rdns_verifier,
     )
 
 
@@ -718,6 +1087,8 @@ def analyze_text(
     llms_txt_text: str | None = None,
     ip_ranges_data: dict[str, Any] | None = None,
     storm_rpm: int = 60,
+    honeypot_paths: list[str] | None = None,
+    rdns_verifier: Any | None = None,
 ) -> AnalysisReport:
     """Analyze inline log text (used by tests and MCP server)."""
     privacy = IPPrivacy(mode=ip_mode)
@@ -738,4 +1109,6 @@ def analyze_text(
         llms_txt=llms_txt,
         ip_verifier=ip_verifier,
         storm_rpm=storm_rpm,
+        honeypot_paths=honeypot_paths,
+        rdns_verifier=rdns_verifier,
     )

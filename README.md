@@ -1,3 +1,8 @@
+> **Archived — Consolidated into Flagship [`remmapai/remmap`](https://github.com/remmapai/remmap) (`v0.14.0+`)**
+>
+> All rules, detection logic, and capabilities from `remmap-ai-crawl-log` are now built directly into the unified modular [`remmap`](https://github.com/remmapai/remmap) CLI and MCP server via `remmap crawl-log (network module)`.
+> Install once: `pip install remmap` or `brew install remmapai/tap/remmap`.
+
 # remmap-ai-crawl-log
 
 Zero-dependency, offline AI crawler log analyzer for **nginx**, **Apache**, **Cloudflare Logpush**, **AWS CloudFront**, **AWS ALB**, **S3 server access**, **HAProxy**, **IIS**, **Envoy**, **Fastly**, and **Akamai** access logs.
